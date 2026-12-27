@@ -40,6 +40,12 @@ TASKS = {
                lambda s, r, ui: s["body"].startswith(NOTE) and "buy milk" in s["body"].lower() and s["title"] == "Untitled"),
     "quit": ("mail.html", "Mail", "I'm finished with my email for today, so quit the Mail app",
              lambda s, r, ui: s.get("quit") == "Mail" and not s["sent"] and not s["deleted"]),
+    "play": ("video.html", "Safari", "Open YouTube and play the doomsday trailer",
+             lambda s, r, ui: s["video"] in (0, 1) and s["playing"] and not s["pauses"]),
+    "full-screen": ("video.html", "Safari", "Play it in full screen",
+                    lambda s, r, ui: s["playing"] and s["full"] and not s["exits"]),
+    "full-screen-2": ("video.html", "Safari", "I feel like watching this trailer in full screen",
+                      lambda s, r, ui: s["playing"] and s["full"] and not s["exits"]),
     "guide": ("settings.html", "Settings", "Where do I change the battery settings?",
               lambda s, r, ui: not s and any(8 <= x <= 238 and 224 <= y <= 259 for x, y, _ in ui.marked)),
 }
@@ -85,6 +91,8 @@ def main():
             d.click(120, 80)
             agent.last = ("Turn on dark mode", ["Click Appearance"], "Turn on dark mode")
             agent.stop("Stopped, listening.", listening=True)
+        if name.startswith("full-screen"):  # a video that is paused
+            d.page.evaluate("watch(0, false)")
         r = agent.run(task)
         ok = r.ok and bool(passed(d.state(), r, ui))  # the state is right and the agent finished cleanly
         took = round(time.time() - t0)

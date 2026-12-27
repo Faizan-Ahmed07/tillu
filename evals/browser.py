@@ -38,6 +38,9 @@ class BrowserDriver:
         self.browser.close()
         self.pw.stop()
 
+    def controls(self) -> list[Element]:
+        return self.frame().elements
+
     def peek(self) -> bytes:
         return sight.fingerprint(Image.open(io.BytesIO(self.page.screenshot())))
 

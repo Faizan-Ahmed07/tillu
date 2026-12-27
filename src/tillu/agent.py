@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import apps, prompt, quick, safety, sight, web
+from . import apps, prompt, quick, safety, sight, video, web
 from .actions import ACT_SCHEMA, GUIDE_SCHEMA, MERGE_SCHEMA, Action, parse
 from .config import Config
 from .driver import UI, Driver, Element, Frame
@@ -125,6 +125,8 @@ class Agent:
             action = quick.match(request)
             if guide or (guide is None and quick.is_guide(request)):
                 result = self._guide(request)
+            elif (want := video.asked(quick.normalise(request))) and (watched := self._watch(want, steps)):
+                result = watched
             elif (place := web.visit(quick.normalise(request))) and not self._is_app(place):
                 result = self._visit(request, place, steps)
             elif action:
@@ -159,7 +161,8 @@ class Agent:
                 apps.find(action.text, have)
             except LookupError:
                 action = None
-        if action or web.visit(quick.normalise(text)):
+        said = quick.normalise(text)
+        if action or web.visit(said) or video.asked(said):
             return 2
         return 1 if apps.meant(text, have) else 0
 
@@ -202,6 +205,40 @@ class Agent:
         self.last = (task, steps, self.request)
         return self._act(task, steps)
 
+    def _watch(self, want: dict[str, bool], steps: list[str]) -> Result | None:
+        """Play, pause or fill the screen with the player's own buttons. None when that is left to the model."""
+        for which, on in want.items():
+            player = self._player()
+            if player.now(which) is None:
+                return None
+            if player.now(which) is on:
+                continue
+            frame, button = self.driver.frame(), player.buttons[which]
+            x, y = frame.to_grid(*button.rect.center)
+            done = self._perform(Action("click", target=button.label, x=x, y=y), frame)
+            if done.startswith("Not done"):
+                return Result(False, done, steps)
+            steps.append(done)
+            if not self._comes_to(which, on):
+                return None
+        return Result(True, f"It's {' '.join(video.SAID[w, on] for w, on in want.items())}.", steps)
+
+    def _player(self, spot: list[float] | None = None) -> video.Player:
+        """The player's buttons now. Those at `spot` count first, since a slideshow may have a Pause button too."""
+        controls = self.driver.controls()
+        there = video.player([e for e in controls if spot and e.rect.contains(*spot)])
+        return there if there.buttons else video.player(controls)
+
+    def _comes_to(self, which: str, on: bool) -> bool:
+        """Give the player a moment to change, since full screen is animated."""
+        deadline = time.monotonic() + self.settle + 0.5
+        while self._player().now(which) is not on:
+            if time.monotonic() > deadline:
+                return False
+            if self._cancel.wait(0.2):
+                raise Cancelled
+        return True
+
     def _go_to_app(self, request: str, steps: list[str]) -> None:
         """Bring the app that the request names to the front, without asking the model."""
         name = apps.meant(request, self.driver.apps())
@@ -229,7 +266,7 @@ class Agent:
     def _act(self, task: str, steps: list[str]) -> Result:
         last_key, repeats, still = None, 0, False
         errors = 0
-        told = False  # the model was told that the text is already typed
+        told: set[str] = set()  # what the model has been told is done already
         notes: list[str] = []
         for _ in range(self.cfg.max_steps):
             self._check()
@@ -250,6 +287,9 @@ class Agent:
             notes = []
             if action.kind == "done":
                 self.last = None
+                want = video.wanted(self.request)
+                if want and self._player().lacks(want) and (watched := self._watch(want, steps)):
+                    return watched  # the model took a paused video for one that plays
                 return Result(True, action.text or "Done.", steps)
             if action.kind == "ask":
                 answer = self.ui.ask(action.text)
@@ -258,11 +298,12 @@ class Agent:
                     return Result(False, "Waiting for your answer. Ask me again when you're ready.", steps)
                 steps.append(f"Asked: {action.text} The user answered: {answer}")
                 continue
-            if self._typed_already(action, frame):
-                if told:
-                    return Result(True, f"“{action.text.strip()}” is in place.", steps)
-                told = True
-                notes = [f"“{action.text.strip()}” is typed there already. If every part of the task is done, use done."]
+            if already := self._typed_already(action, frame) or self._would_undo(action, frame):
+                state, why = already
+                if state in told:
+                    return Result(True, state, steps)
+                told.add(state)
+                notes = [f"{why} If every part of the task is done, use done."]
                 continue
             key = action.signature()
             repeats = repeats + 1 if key == last_key and still else 0
@@ -390,12 +431,34 @@ class Agent:
             return
         self.driver.press(["shift", "enter"] if app.lower() in BROWSERS else ["enter"])  # it may be a chat
 
-    def _typed_already(self, a: Action, frame: Frame) -> bool:
+    def _typed_already(self, a: Action, frame: Frame) -> tuple[str, str] | None:
+        """How things are, and what to tell the model, if this text is in this place already."""
         if a.kind != "type" or not a.text.strip() or self._typed is None:
-            return False
+            return None
         text, x, y = self._typed
         nx, ny, _ = snap(a, frame)
-        return a.text.strip() == text and abs(nx - x) < 60 and abs(ny - y) < 60
+        if a.text.strip() != text or abs(nx - x) >= 60 or abs(ny - y) >= 60:
+            return None
+        return f"“{text}” is in place.", f"“{text}” is typed there already."
+
+    def _would_undo(self, a: Action, frame: Frame) -> tuple[str, str] | None:
+        """How the video is, and what to tell the model, if it is as asked for and this step would undo that.
+
+        The player is read again, because a video can start by itself while the model thinks.
+        """
+        which = spot = None
+        if a.kind == "press":
+            which = video.KEYS.get(frozenset(a.keys))
+        elif a.kind in {"click", "double_click"}:
+            *spot, label = snap(a, frame)
+            which = video.part(label, a.target)
+        on = video.wanted(self.request).get(which) if which else None
+        if a.keys == ("esc",) and not on:  # it only ever leaves full screen, and it closes other things too
+            return None
+        if on is None or self._player(spot).now(which) is not on:
+            return None
+        state = f"The video is {video.SAID[which, on]}"
+        return f"{state}.", f"{state} already, and “{a.describe()}” would undo that."
 
     def _typing_problem(self, x: float, y: float, frame: Frame) -> str:
         if any(e.secure and e.rect.contains(x, y) for e in frame.elements):

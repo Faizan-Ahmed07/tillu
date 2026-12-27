@@ -1,0 +1,68 @@
+"""Reads made-up windows through the real reader. What macOS itself reports is checked on a Mac, in evals/."""
+
+import ctypes
+import importlib
+import sys
+import types
+from unittest.mock import MagicMock
+
+import pytest
+
+from tillu import video
+from tillu.driver import Rect
+
+SCREEN = Rect(0, 0, 1800, 1169)
+
+
+def node(role, title="", children=(), x=10, y=10, w=40, h=30):
+    return {"AXRole": role, "AXTitle": title, "AXChildren": list(children), "AXPosition": ("p", x, y), "AXSize": ("s", w, h)}
+
+
+@pytest.fixture
+def ax(monkeypatch):
+    fake = types.SimpleNamespace(
+        kAXValueCGPointType=1, kAXValueCGSizeType=2,
+        AXUIElementCreateApplication=lambda pid: fake.app,
+        AXUIElementSetMessagingTimeout=lambda *a: 0,
+        AXUIElementSetAttributeValue=lambda *a: -1,
+        AXUIElementCopyAttributeValue=lambda el, name, _: (0, el[name]) if name in el else (-1, None),
+        AXUIElementCopyMultipleAttributeValues=lambda el, names, *_: (0, [el.get(n) for n in names]),
+        AXValueGetValue=lambda v, kind, _: (True, types.SimpleNamespace(x=v[1], y=v[2]) if kind == 1
+                                            else types.SimpleNamespace(width=v[1], height=v[2])))
+    monkeypatch.setitem(sys.modules, "ApplicationServices", fake)
+    monkeypatch.setattr(ctypes, "CDLL", MagicMock())
+    monkeypatch.delitem(sys.modules, "tillu.mac.ax", raising=False)
+    module = importlib.import_module("tillu.mac.ax")
+    yield fake, module
+    sys.modules.pop("tillu.mac.ax", None)
+
+
+def nested(child, depth):
+    for _ in range(depth):
+        child = node("AXGroup", children=[child])
+    return child
+
+
+def page(fake):
+    """A video page: the player's buttons sit deeper than a long list of comments."""
+    bar = node("AXGroup", children=[node("AXButton", "Pause (k)"), node("AXButton", "Full screen (f)", x=700)])
+    comments = node("AXGroup", children=[node("AXButton", f"Like comment {n}") for n in range(190)])
+    replies = node("AXGroup", children=[node("AXLink", f"Reply {n}") for n in range(110)])
+    window = node("AXWindow", "Trailer - YouTube", [comments, replies, nested(bar, 6), nested(comments, 9)])
+    fake.app = {"AXFocusedWindow": window}
+
+
+def test_the_usual_look_stops_before_a_deep_player(ax):
+    fake, module = ax
+    page(fake)
+    title, found = module.controls(1, SCREEN)
+    assert title == "Trailer - YouTube" and len(found) == 80 and not video.player(found).buttons
+
+
+def test_the_longer_look_finds_the_player_and_then_stops(ax):
+    fake, module = ax
+    page(fake)
+    _, found = module.controls(1, SCREEN, budget=1.5, limit=1000, until=video.finder())
+    player = video.player(found)
+    assert player.now("play") is True and player.now("full") is False
+    assert found[-1].label == "Full screen (f)" and len(found) == 302

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import time
 from collections import deque
+from collections.abc import Callable
 
 import ApplicationServices as AS
 
@@ -64,8 +65,9 @@ def _borrowed_label(children) -> str:
     return ""
 
 
-def controls(pid: int, bounds: Rect, budget: float = 0.35, limit: int = 80) -> tuple[str, list[Element]]:
-    """(window title, controls) of the app's focused window, within a time budget."""
+def controls(pid: int, bounds: Rect, budget: float = 0.35, limit: int = 80,
+             until: Callable[[Element], bool] = lambda e: False) -> tuple[str, list[Element]]:
+    """(window title, controls) of the app's focused window, within a time budget or until the one looked for."""
     app = AS.AXUIElementCreateApplication(pid)
     AS.AXUIElementSetMessagingTimeout(app, 0.25)
     if pid not in _asked:
@@ -75,14 +77,15 @@ def controls(pid: int, bounds: Rect, budget: float = 0.35, limit: int = 80) -> t
         if AS.AXUIElementSetAttributeValue(app, "AXManualAccessibility", True) == 0:
             deadline = time.monotonic() + 2.5
             while time.monotonic() < deadline:
-                title, found = _read(app, bounds, budget, limit)
+                title, found = _read(app, bounds, budget, limit, until)
                 if sum(e.role not in ("menu", "menu item", "button") for e in found) or len(found) > 20:
                     return title, found
                 time.sleep(0.25)
-    return _read(app, bounds, budget, limit)
+    return _read(app, bounds, budget, limit, until)
 
 
-def _read(app, bounds: Rect, budget: float, limit: int) -> tuple[str, list[Element]]:
+def _read(app, bounds: Rect, budget: float, limit: int,
+          until: Callable[[Element], bool]) -> tuple[str, list[Element]]:
     window = _get(app, "AXFocusedWindow") or _get(app, "AXMainWindow")
     title = _text(_get(window, "AXTitle")) if window is not None else ""
     deadline = time.monotonic() + budget
@@ -107,6 +110,8 @@ def _read(app, bounds: Rect, budget: float, limit: int) -> tuple[str, list[Eleme
         value = "" if secure else _value(role, a.get("AXValue"))
         if label or value or role in ("AXTextField", "AXTextArea"):
             found.append(Element(ROLES[role], label, rect, value, a.get("AXFocused") is True, secure))
+            if until(found[-1]):
+                break
     return title, found
 
 

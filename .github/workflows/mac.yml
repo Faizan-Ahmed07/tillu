@@ -8,7 +8,7 @@ concurrency:
   group: mac-check
   cancel-in-progress: true
 permissions:
-  contents: write # to leave its screenshots and log on the branch "mac-check-results"
+  contents: read
 jobs:
   mac:
     runs-on: macos-15
@@ -63,9 +63,10 @@ jobs:
           sed -i "" /listen/d ~/.config/tillu/config.toml; pkill -x Tillu || true; sleep 1; open ~/Applications/Tillu.app; sleep 8
           { codesign -dv ~/Applications/Tillu.app; pgrep -fl Tillu; cat ~/Library/Logs/Tillu/app.log; } 2>&1 | tee out/app.txt
           screencapture -x out/app.png || true
-      - name: Leave the results on a branch
+      - name: Keep the screenshots and logs
         if: always()
-        run: |
-          cd out && git init -q -b mac-check-results && git add -A
-          git -c user.name=mac-check -c user.email=mac-check@users.noreply.github.com commit -qm "Mac check of ${GITHUB_SHA::7}"
-          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" mac-check-results
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-check
+          path: out
+          retention-days: 14

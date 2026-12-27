@@ -6,6 +6,7 @@ you. It runs entirely on your own Mac with open models: no account, no API key, 
 | Say this | What happens |
 |---|---|
 | "Tillu, open Safari and search YouTube for lofi beats" | Opens YouTube's results in Safari |
+| "Tillu, play it in full screen" | Presses play and full screen in the video on the page |
 | "Tillu, close Chrome" | Quits it politely, so it can still ask about unsaved work |
 | "Tillu, change the title to Today in Obsidian" | Goes to Obsidian and renames the note |
 | "Tillu, add buy milk to this note" | Types it on a new line at the end |

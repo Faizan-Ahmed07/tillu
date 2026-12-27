@@ -7,9 +7,9 @@ from pathlib import Path
 
 import AppKit
 
-from .. import apps, sight
+from .. import apps, sight, video
 from ..config import Config
-from ..driver import Frame, Rect
+from ..driver import Element, Frame, Rect
 from . import ax, capture
 from .events import Input
 
@@ -48,6 +48,13 @@ class MacDriver:
             title, elements = ax.controls(app.processIdentifier(), bounds)
         img = self.screen.grab(number, bounds)
         return Frame(capture.encode(img), bounds, name, title, elements, self.peek())
+
+    def controls(self) -> list[Element]:
+        app = front_app()
+        if not (self.cfg.use_accessibility and app and ax.trusted()):
+            return []
+        # A long page of comments can use up the usual limits before the player's buttons are reached.
+        return ax.controls(app.processIdentifier(), self.display[1], budget=1.5, limit=1000, until=video.finder())[1]
 
     def peek(self) -> bytes:
         number, bounds = self.display

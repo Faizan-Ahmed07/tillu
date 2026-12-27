@@ -18,14 +18,14 @@ from pathlib import Path
 
 import numpy as np
 
-from tillu import config
+from tillu import config, video
 from tillu.agent import Agent
 from tillu.llm import Ollama
 from tillu.mac.driver import MacDriver
 from tillu.voice import Speech
 from tillu.wake import HINT, after_name
 
-faulthandler.dump_traceback_later(420, exit=True)  # print a traceback if it hangs
+faulthandler.dump_traceback_later(480, exit=True)  # print a traceback if it hangs
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 real = "--model" in sys.argv
@@ -126,6 +126,24 @@ if not real:
     f = driver.frame()
     ok = f.app == "Safari" and "doomsday trailer" in f.window.lower()
     result("search YouTube in Safari", ok, f"{f.app}, window {f.window!r}. {r.text} It took {took:.1f} s")
+
+    # A copy of a video page, because YouTube itself may ask a cloud Mac to sign in.
+    server = subprocess.Popen([sys.executable, "-m", "http.server", "8123", "--bind", "127.0.0.1", "--directory",
+                               str(Path(__file__).parent / "pages")], stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    subprocess.run(["open", "-a", "Safari", "http://127.0.0.1:8123/video.html#paused"], timeout=30)
+    time.sleep(5)
+    for text, play, full in (("Play it in full screen", True, True), ("Play it in full screen", True, True),
+                             ("Pause the video", False, True), ("Exit full screen", False, False)):
+        t = time.monotonic()
+        r = agent.run(text)
+        took = time.monotonic() - t
+        time.sleep(1.5)
+        player = video.player(driver.controls())
+        shoot(f"video-{text.split()[0].lower()}")
+        result(f"{text} (Safari)", r.ok and (player.now("play"), player.now("full")) == (play, full),
+               f"{r.text} It took {took:.1f} s. Buttons: {[e.label for e in player.buttons.values()]}")
+    server.terminate()
 
     speech = Speech(cfg.whisper_model, cfg.language)
     speech.load()

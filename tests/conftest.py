@@ -29,6 +29,9 @@ class FakeDriver:
     def frame(self):
         return Frame(png(), Rect(100, 50, 1000, 500), self.app, "Window", self.elements, self._print())
 
+    def controls(self):
+        return self.elements
+
     def peek(self):
         return self._print()
 

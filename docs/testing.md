@@ -16,8 +16,8 @@ A step that needed the model took about 40 seconds on that Mac. `tillu doctor` m
 
 ## Tasks with the 4B model
 
-A browser window stood in for the desktop, with small copies of a settings app, a mail app, a file list and a notes app. A
-task passes only if the window ends up right and the model says it is finished. All 13 pass:
+A browser window stood in for the desktop, with small copies of a settings app, a mail app, a file list, a notes app and a
+video site. A task passes only if the window ends up right and Tillu says it is finished. All 16 pass:
 
 | Task | Steps |
 |---|---|
@@ -31,6 +31,9 @@ task passes only if the window ends up right and the model says it is finished. 
 | Change a value from draft to done | 2 |
 | Add a line at the end of a note | 1 |
 | Quit an app | 1 |
+| "Open YouTube and play the doomsday trailer", which starts by itself while the model thinks | 2 |
+| "Play it in full screen" | 2, without the model |
+| "I feel like watching this trailer in full screen" | 3 |
 | "Actually, the other one instead", mid-task | 3 |
 | "And this one too", mid-task | 5 |
 | "Where do I change the battery settings?" | It pointed at the right row |
