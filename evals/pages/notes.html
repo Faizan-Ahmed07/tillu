@@ -1,0 +1,19 @@
+<!doctype html><title>Untitled - Vault - Obsidian</title><style>
+body{margin:0;font:15px Arial;color:#222;display:flex;height:100vh}nav{width:250px;background:#f3f3f5;border-right:1px solid #ddd;padding:12px 8px}
+nav button{display:block;width:100%;text-align:left;border:0;background:none;padding:6px 14px;font:inherit;border-radius:5px}nav button.on{background:#dcdce4}
+nav h4{margin:6px 14px 10px;font-size:13px;color:#777}main{flex:1;display:flex;flex-direction:column}
+.tab{height:38px;background:#e9e9ec;padding:0 14px;display:flex;align-items:center;font-size:13px}.tab b{background:#fff;padding:9px 16px;border-radius:7px 7px 0 0;font-weight:400}
+.path{text-align:center;color:#888;font-size:13px;padding:10px}article{width:700px;margin:8px auto;flex:1}[contenteditable]{outline:0}
+#title{font-size:30px;font-weight:700;margin:0 0 14px}.props{border-bottom:1px solid #eee;padding-bottom:12px;margin-bottom:16px}
+.props div{display:flex;align-items:center;gap:8px;color:#777;font-size:14px;margin:4px 0}.props span{width:110px}.props input{border:0;font:inherit;color:#222;padding:4px;width:300px}
+#body{line-height:1.7;white-space:pre-wrap;min-height:200px}</style>
+<nav><h4>Vault</h4></nav><main><div class=tab><b></b></div><div class=path></div><article><h1 id=title contenteditable></h1>
+<div class=props><div><span>status</span><input id=status aria-label=status value=draft></div><div><span>tags</span><input id=tags aria-label=tags value=planning></div></div>
+<div id=body contenteditable></div></article></main><script>
+const BODY="Call the plumber about the kitchen tap.\nBook the train to Leeds for Thursday morning.\nFinish the slides for the team meeting.";
+const $=s=>document.querySelector(s),files=["Books to read","Meeting notes","Recipes","Untitled","Weekly plan"];
+window.state={title:"Untitled",body:BODY,status:"draft",tags:"planning"};$('#title').textContent="Untitled";$('#body').textContent=BODY;
+function draw(){const t=state.title;$('.tab b').textContent=t;$('.path').textContent='Vault / '+t;document.title=t+' - Vault - Obsidian';
+document.querySelectorAll('nav button').forEach(b=>b.remove());files.map(f=>f==="Untitled"?t:f).forEach((f,i)=>{const b=document.createElement('button');b.textContent=f;b.className=i===3?'on':'';$('nav').append(b)})}
+draw();$('#title').oninput=()=>{state.title=$('#title').textContent;draw()};$('#title').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('#body').focus()}};
+$('#body').oninput=()=>state.body=$('#body').innerText.trim();for(const k of['status','tags'])$('#'+k).oninput=e=>state[k]=e.target.value;</script>

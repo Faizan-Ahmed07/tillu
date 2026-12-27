@@ -1,0 +1,152 @@
+"""Read the controls of the front window through the Accessibility API."""
+
+from __future__ import annotations
+
+import ctypes
+import time
+from collections import deque
+
+import ApplicationServices as AS
+
+from ..driver import Element, Rect
+
+ROLES = {
+    "AXButton": "button", "AXTextField": "text field", "AXTextArea": "text area", "AXCheckBox": "checkbox",
+    "AXRadioButton": "radio button", "AXPopUpButton": "pop-up menu", "AXMenuButton": "menu button", "AXLink": "link",
+    "AXComboBox": "combo box", "AXSlider": "slider", "AXDisclosureTriangle": "disclosure", "AXMenuItem": "menu item",
+    "AXMenuBarItem": "menu", "AXTab": "tab", "AXSwitch": "switch", "AXSearchField": "search field", "AXRow": "row",
+    "AXCell": "cell", "AXIncrementor": "stepper", "AXImage": "image",
+}
+ATTRS = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize", "AXFocused",
+         "AXChildren", "AXPlaceholderValue", "AXHelp"]
+# Rows and images usually have no name of their own; their text is in a child.
+BORROW = {"AXRow", "AXCell", "AXLink", "AXButton"}
+_asked: set[int] = set()  # apps that were asked to list their controls
+
+
+def _get(el, name):
+    err, value = AS.AXUIElementCopyAttributeValue(el, name, None)
+    return value if err == 0 else None
+
+
+def _many(el) -> dict:
+    err, values = AS.AXUIElementCopyMultipleAttributeValues(el, ATTRS, 0, None)
+    if err != 0 or values is None:
+        return {}
+    return dict(zip(ATTRS, values, strict=False))
+
+
+def _rect(a: dict) -> Rect | None:
+    try:
+        ok_p, p = AS.AXValueGetValue(a["AXPosition"], AS.kAXValueCGPointType, None)
+        ok_s, s = AS.AXValueGetValue(a["AXSize"], AS.kAXValueCGSizeType, None)
+    except (KeyError, TypeError, ValueError):  # a missing attribute arrives as an AXError value
+        return None
+    if not ok_p or not ok_s or s.width < 4 or s.height < 4:
+        return None
+    return Rect(p.x, p.y, s.width, s.height)
+
+
+def _text(value) -> str:
+    return " ".join(value.split())[:120] if isinstance(value, str) else ""
+
+
+def _borrowed_label(children) -> str:
+    """First text found in the next two levels."""
+    queue = deque((c, 1) for c in (children or [])[:6])
+    while queue:
+        el, depth = queue.popleft()
+        role = _get(el, "AXRole")
+        if role in ("AXStaticText", "AXTextField") and (t := _text(_get(el, "AXValue")) or _text(_get(el, "AXTitle"))):
+            return t
+        if depth < 3:
+            queue.extend((c, depth + 1) for c in (_get(el, "AXChildren") or [])[:4])
+    return ""
+
+
+def controls(pid: int, bounds: Rect, budget: float = 0.35, limit: int = 80) -> tuple[str, list[Element]]:
+    """(window title, controls) of the app's focused window, within a time budget."""
+    app = AS.AXUIElementCreateApplication(pid)
+    AS.AXUIElementSetMessagingTimeout(app, 0.25)
+    if pid not in _asked:
+        _asked.add(pid)
+        # Electron apps such as Obsidian and Slack list their controls only when asked, after a short delay.
+        # Other apps reject this attribute and need no wait.
+        if AS.AXUIElementSetAttributeValue(app, "AXManualAccessibility", True) == 0:
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                title, found = _read(app, bounds, budget, limit)
+                if sum(e.role not in ("menu", "menu item", "button") for e in found) or len(found) > 20:
+                    return title, found
+                time.sleep(0.25)
+    return _read(app, bounds, budget, limit)
+
+
+def _read(app, bounds: Rect, budget: float, limit: int) -> tuple[str, list[Element]]:
+    window = _get(app, "AXFocusedWindow") or _get(app, "AXMainWindow")
+    title = _text(_get(window, "AXTitle")) if window is not None else ""
+    deadline = time.monotonic() + budget
+    # The menu bar first: it is short, and an open menu hangs off it.
+    queue = deque(x for x in (_get(app, "AXMenuBar"), window) if x is not None)
+    found: list[Element] = []
+    while queue and len(found) < limit and time.monotonic() < deadline:
+        a = _many(queue.popleft())
+        role = a.get("AXRole")
+        children = a.get("AXChildren")
+        children = list(children) if isinstance(children, (list, tuple)) or hasattr(children, "count") else []
+        rect = _rect(a)
+        if role != "AXMenu" or rect:  # a closed menu has no size: skip what is in it
+            queue.extend(children[:200])
+        if role not in ROLES or rect is None or not bounds.contains(*rect.center):
+            continue
+        label = _text(a.get("AXTitle")) or _text(a.get("AXDescription")) or _text(a.get("AXPlaceholderValue"))
+        if not label and role in BORROW:
+            label = _borrowed_label(children)
+        label = label or _text(a.get("AXHelp"))
+        secure = a.get("AXSubrole") == "AXSecureTextField"
+        value = "" if secure else _value(role, a.get("AXValue"))
+        if label or value or role in ("AXTextField", "AXTextArea"):
+            found.append(Element(ROLES[role], label, rect, value, a.get("AXFocused") is True, secure))
+    return title, found
+
+
+def _value(role: str, value) -> str:
+    if role in ("AXCheckBox", "AXSwitch", "AXRadioButton") and isinstance(value, (int, bool)):
+        return "on" if value else "off"
+    return _text(value)
+
+
+def _focused():
+    return _get(AS.AXUIElementCreateSystemWide(), "AXFocusedUIElement")
+
+
+def focused_text() -> Element | None:
+    """The text field the keyboard goes to. None in a list, a spreadsheet, or an app that does not say."""
+    focused = _focused()
+    a = _many(focused) if focused is not None else {}
+    rect = _rect(a)
+    if rect is None or a.get("AXRole") not in ("AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"):
+        return None
+    value = a.get("AXValue")
+    return Element(ROLES[a["AXRole"]], _text(a.get("AXTitle")), rect, value if isinstance(value, str) else "", True,
+                   a.get("AXSubrole") == "AXSecureTextField")
+
+
+def selected_text() -> str | None:
+    """What is selected where the keyboard goes, or None when the app does not say."""
+    focused = _focused()
+    text = _get(focused, "AXSelectedText") if focused is not None else None
+    return str(text) if text is not None else None
+
+
+_carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+_carbon.IsSecureEventInputEnabled.restype = ctypes.c_bool
+
+
+def password_field_active() -> bool:
+    """True while any app has asked macOS to protect typing, as every password field does."""
+    return bool(_carbon.IsSecureEventInputEnabled())
+
+
+def trusted(prompt: bool = False) -> bool:
+    return bool(AS.AXIsProcessTrustedWithOptions({AS.kAXTrustedCheckOptionPrompt: prompt}))

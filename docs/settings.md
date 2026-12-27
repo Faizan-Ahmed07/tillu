@@ -1,0 +1,66 @@
+# Settings and troubleshooting
+
+## Settings
+
+`~/.config/tillu/config.toml`. Every line is optional, and these are the defaults. Restart Tillu after a change.
+
+```toml
+hotkey = "ctrl+space"
+listen = true            # listen for the name
+sensitivity = 0.5        # 0 to 1. Higher hears you more easily, and wakes by mistake more often
+microphone = ""          # part of a name, "system" for the one macOS uses, or empty for the Mac's own
+accurate = true          # write requests down with Parakeet as well as Whisper. English only
+whisper_model = "small.en"
+language = "en"          # for other languages, also set whisper_model = "small"
+speak = false            # read answers aloud
+max_edge = 1280          # longest side of the screenshot. 960 is faster, 1600 reads small text better
+max_steps = 25
+use_accessibility = true # give the model the list of controls macOS reports
+ask_in_apps = ["Terminal", "iTerm2", "Ghostty", "Warp", "kitty", "Script Editor", "System Settings"]
+blocked_apps = ["Passwords", "Keychain Access", "1Password", "Bitwarden", "KeePassXC", "Dashlane"]
+```
+
+- **`ask_in_apps`**: every action in these waits for your approval. Take "System Settings" out if that gets tiresome.
+- **`blocked_apps`**: Tillu never acts in these.
+
+## Another model
+
+```bash
+uv run tillu setup --no-app --model hf.co/OWNER/REPO-GGUF:QUANT
+```
+
+Any name from Ollama works too. The model has to accept images and give positions on a 0–1000 grid, as Holo 3.1 and Qwen3.5
+do. Models that count in pixels will miss. If the 9B feels slow, use the 4B:
+`hf.co/mradermacher/Holo-3.1-4B-GGUF:Q4_K_M`.
+
+## Update
+
+```bash
+cd ~/tillu && git pull && uv sync --no-dev && uv run --no-dev tillu setup --no-app
+```
+
+Then quit Tillu from the menu bar and open it again. The app itself is not rebuilt, so macOS keeps its permissions.
+
+## When something is wrong
+
+| Problem | Try |
+|---|---|
+| Anything | `uv run tillu doctor` checks the setup and times one step |
+| It doesn't hear its name, or wakes by mistake | `uv run tillu hear` shows what it hears without acting. Then change `sensitivity` |
+| It misunderstood or did the wrong thing | *Open logs* in its menu. Each request has a file with what it heard, thought and did |
+| It sees nothing or can't click | Turn it off and on again under both permissions, then reopen it |
+| Control+Space does something else | Set another `hotkey`, or free the shortcut in System Settings > Keyboard |
+| A window called *Device Control and Data Access* or *System & App Protection Override* | That is Accessibility on macOS 27. In the second, choose only Tillu |
+| Bluetooth headphones sound like a phone call | Leave `microphone` empty, so that it uses the Mac's own |
+| Typed words get changed | macOS autocorrect also corrects what Tillu types. Turn it off in the app or in System Settings |
+
+The logs are in `~/Library/Logs/Tillu`. They hold your requests and any text Tillu typed, but no audio and no screenshots.
+Delete them whenever you like.
+
+## From Terminal
+
+```bash
+uv run tillu do "open the Downloads folder"
+```
+
+This uses Terminal's own permissions. Control+C stops it.

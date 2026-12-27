@@ -1,0 +1,63 @@
+import pytest
+from conftest import FakeDriver, FakeModel, FakeUI
+
+from tillu import quick, web
+from tillu.agent import Agent
+from tillu.config import Config
+
+YT = "https://www.youtube.com/results?search_query="
+
+
+@pytest.mark.parametrize("said,url,browser,rest", [
+    ("Open Safari and open YouTube and search for doomsday trailer.", YT + "doomsday+trailer", "safari", ""),
+    ("open youtube and search for cats", YT + "cats", "", ""), ("search youtube for cats", YT + "cats", "", ""),
+    ("Search for cats on YouTube", YT + "cats", "", ""),
+    ("search on you tube for cats & dogs", YT + "cats+%26+dogs", "", ""),
+    ("play doomsday trailer on youtube", YT + "doomsday+trailer", "", "play the video that fits “doomsday trailer” best"),
+    ("open youtube, search for doomsday trailer and play the first one", YT + "doomsday+trailer", "",
+     "play the first one"),
+    ("open youtube and play the first video", "https://www.youtube.com", "", "play the first video"),
+    ("search for in the end by linkin park on youtube", YT + "in+the+end+by+linkin+park", "", ""),
+    ("open safari and search for flights to Leeds", "https://www.google.com/search?q=flights+to+leeds", "safari", ""),
+    ("search github for ollama in chrome", "https://github.com/search?q=ollama", "chrome", ""),
+    ("search wikipedia for bread and butter", "https://en.wikipedia.org/w/index.php?search=bread+and+butter", "", ""),
+    ("open youtube in chrome", "https://www.youtube.com", "chrome", ""),
+    ("open youtube and turn on dark mode", "https://www.youtube.com", "", "turn on dark mode"),
+])
+def test_places(said, url, browser, rest):
+    v = web.visit(quick.normalise(said))
+    assert (v.url, v.browser, v.rest) == (url, browser, rest)
+
+
+@pytest.mark.parametrize("said", ["search for budget", "find my notes", "open safari", "open mail and search for invoice",
+                                  "play the next song", "find the file tax return", "open safari and close it",
+                                  "open the google doc", "close youtube", "turn on dark mode"])
+def test_these_need_the_screen(said):
+    assert web.visit(quick.normalise(said)) is None
+
+
+def run(request, *replies, installed=()):
+    d, model, ui = FakeDriver(), FakeModel(*replies), FakeUI()
+    if installed:
+        d.apps = lambda: dict.fromkeys(installed)
+    return Agent(d, model, ui, Config(), settle=0.2).run(request), d, model, ui
+
+
+def test_a_search_on_a_site_needs_no_model_and_no_approval():
+    r, d, _, ui = run("Open Safari and open YouTube and search for doomsday trailer")
+    assert r.ok and r.text == "Searched YouTube for “doomsday trailer”."
+    assert d.calls == [("open_url", YT + "doomsday+trailer", "safari")] and ui.questions == []
+
+
+def test_the_model_does_what_is_left():
+    done = {"thought": "", "action": "done", "answer": "Playing."}
+    r, d, model, _ = run("open youtube, search for cats and play the first one", done)
+    assert r.text == "Playing." and d.calls == [("open_url", YT + "cats")]
+    assert "Task: play the first one\n" in model.prompts[0] and "1. Searched YouTube for “cats”." in model.prompts[0]
+
+
+def test_an_installed_app_wins_over_the_site():
+    _, d, *_ = run("open chatgpt", installed=["ChatGPT"])
+    assert d.calls == [("open_app", "chatgpt")]
+    _, d, *_ = run("open youtube")
+    assert d.calls == [("open_url", "https://www.youtube.com")]

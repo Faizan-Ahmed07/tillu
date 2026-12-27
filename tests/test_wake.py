@@ -1,0 +1,229 @@
+import sys
+import threading
+import time
+import wave
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+from conftest import FakeDriver, FakeModel, FakeUI
+
+from tillu.agent import Agent
+from tillu.config import Config
+from tillu.voice import Mic, Recorder, Speech, choose, reworded
+from tillu.wake import RATE, Detector, Listener, after_name
+
+
+@pytest.mark.parametrize("wrote,request_", [
+    ("Tillu, open Safari.", "open Safari."), ("Hey Tillu! Scroll down", "Scroll down"),
+    ("Till you open Safari", "open Safari"),
+    ("Tilu", ""), ("Hey, Tilloo.", ""), ("so anyway Tillu, stop", "stop"), ("TILLU - new tab", "new tab"),
+    ("Open Safari", None), ("", None), ("The tiller is on the hill", None), ("Till Friday", None), ("Hello there", None),
+    ("I was saying to them that Tillu is a film", None), ("Tilly went home", None),
+    ("Hello, I am Tillu. I am from Poland.", None), ("I'm Tillu, good morning. I'm Tillu", None),
+    ("Tillu. Hey, Tillu, open Safari", "open Safari"), ("Tillu, good morning. Tillu, good morning.", ""),
+    ("Hello Tillu, thank you.", ""), ("Tillu, thank you. Hey Tillu", ""),
+    ("Tillu, search for thank you cards", "search for thank you cards"), ("Tillu, good evening. " * 6, ""),
+])
+def test_after_name(wrote, request_):
+    assert after_name(wrote) == request_
+
+
+BLOCK = np.full(RATE // 25, 0.1, "float32")  # 40 ms
+QUIET = np.zeros(RATE // 25, "float32")
+
+
+class Scripted:
+    """Fires on the block that follows `after` seconds."""
+
+    def __init__(self, after=2.0, score=1.0):
+        self.after, self.score, self.fed = after, score, 0
+
+    def feed(self, block):
+        self.fed += len(block)
+        return self.score if self.fed / RATE >= self.after else 0.0
+
+    def reset(self):
+        self.fed = -10**9
+
+
+def loud_until(audio):
+    loud = np.nonzero(np.abs(audio) > 0.01)[0]
+    return (loud[-1] + 1) / RATE if len(loud) else 0.0
+
+
+def listen(sounds, score=1.0):
+    names, requests = [], []
+    ear = Listener(Scripted(score=score), lambda: names.append(1), requests.append, last_speech=loud_until)
+    for block, seconds in sounds:
+        for _ in range(round(seconds * 25)):
+            ear.take(block)
+    return ear, names, requests
+
+
+def test_a_request_ends_when_you_stop_talking():
+    _, names, (request,) = listen([(QUIET, 1.4), (BLOCK, 2.6), (QUIET, 2)])
+    assert names == [1]
+    # 1.6 s from before the name was noticed at 2 s, 2 s more of talking, and the pause
+    assert 4.3 < len(request) / RATE < 4.7 and loud_until(request) == pytest.approx(3.6, abs=0.05)
+
+
+def test_it_waits_a_while_after_the_name_alone():
+    _, names, requests = listen([(QUIET, 1.4), (BLOCK, 0.6), (QUIET, 2.5), (BLOCK, 1), (QUIET, 1.5)])
+    assert names == [1] and len(requests) == 1 and loud_until(requests[0]) > 4
+    _, names, requests = listen([(QUIET, 1.4), (BLOCK, 0.6), (QUIET, 3)])
+    assert names == [1] and requests == []
+    _, names, requests = listen([(QUIET, 1.4), (BLOCK, 0.6), (QUIET, 5)])
+    assert len(requests) == 1
+
+
+def test_a_doubtful_name_is_passed_on_without_a_sign():
+    sounds = [(QUIET, 1.4), (BLOCK, 2.6), (QUIET, 2)]
+    for score, signs, passed in ((0.95, 1, 1), (0.6, 0, 1), (0.4, 0, 0)):
+        _, names, requests = listen(sounds, score)
+        assert (len(names), len(requests)) == (signs, passed)
+
+
+def test_it_does_not_listen_for_ever():
+    _, _, requests = listen([(BLOCK, 30)])
+    assert len(requests) == 1 and len(requests[0]) / RATE < 21
+
+
+def test_the_talk_key_takes_over():
+    ear, _, requests = listen([(QUIET, 1.4), (BLOCK, 1)])
+    ear.paused = True
+    ear.take(BLOCK)
+    ear.paused = False
+    for _ in range(100):
+        ear.take(QUIET)
+    assert requests == []
+
+
+def test_choose_the_macs_own_microphone_before_a_headset():
+    devices = [{"name": "AirPods", "max_input_channels": 1}, {"name": "MacBook Pro Speakers", "max_input_channels": 0},
+               {"name": "MacBook Pro Microphone", "max_input_channels": 1}]
+    assert choose(devices) == 2 and choose(devices, "airpods") == 0 and choose(devices, "system") is None
+    assert choose(devices[:1]) is None and choose(devices, "not here") is None
+
+
+@pytest.fixture
+def sd(monkeypatch):
+    fake = MagicMock()
+    fake.query_devices.return_value = [{"name": "MacBook Pro Microphone", "max_input_channels": 1}]
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+    monkeypatch.setattr(Mic, "_notify", Mic.tend)  # at once, without its thread
+    return fake
+
+
+def silence(mic, seconds):
+    for _ in range(round(seconds * 25)):
+        mic._hear(np.zeros((640, 1), "float32"), 640, None, None)
+
+
+def test_one_microphone_for_both(sd):
+    mic, heard = Mic(), []
+    recorder, ear = Recorder(mic), heard.append
+    mic.add(ear)
+    recorder.start()
+    mic._hear(np.ones((640, 1), "float32"), 640, None, None)
+    assert sd.InputStream.call_count == 1 and len(heard) == 1
+    assert len(recorder.stop()) == 640
+    assert not sd.InputStream().close.called
+    mic.remove(ear)
+    assert sd.InputStream().close.called
+
+
+def test_a_silent_microphone_is_swapped_for_the_systems_and_back(sd):
+    mic = Mic()
+    mic.add(print)
+    used = [sd.InputStream.call_args.kwargs["device"]]
+    for seconds in (4, 2, 6):
+        silence(mic, seconds)
+        mic.tend()
+        used.append(sd.InputStream.call_args.kwargs["device"])
+    assert used == [0, 0, None, 0] and sd.InputStream.call_count == 3
+
+
+def test_a_microphone_plugged_in_later_is_found(sd):
+    sd.InputStream.side_effect = [OSError("no device"), OSError("no device"), MagicMock()]
+    said = []
+    mic = Mic(on_error=said.append)
+    mic.add(print)
+    mic.tend()
+    assert said == ["no device"] and mic._stream is None
+    mic.tend()
+    assert mic._stream is not None and sd._initialize.called
+
+
+def test_nobody_waits_for_a_microphone_that_will_not_open(monkeypatch):
+    hold = threading.Event()
+    monkeypatch.setitem(sys.modules, "sounddevice", MagicMock(query_devices=lambda: hold.wait(5) and []))
+    mic = Mic()
+    began = time.monotonic()
+    mic.add(print)
+    recorder = Recorder(mic)
+    recorder.start()
+    assert len(recorder.stop()) == 0 and time.monotonic() - began < 0.5
+    hold.set()
+
+
+def recording(name):
+    with wave.open(str(Path(__file__).parent / "sounds" / f"{name}.wav")) as f:
+        sound = np.frombuffer(f.readframes(f.getnframes()), "<i2").astype("float32") / 32768
+    return np.concatenate([np.zeros(2 * RATE, "float32"), sound, np.zeros(RATE, "float32")])
+
+
+def test_the_real_detector_knows_its_name():
+    d = Detector()
+    assert d.feed(recording("tillu-open-safari")) > 0.8
+    d.reset()
+    assert d.feed(recording("tell-you-later")) < 0.3
+
+
+@pytest.mark.parametrize("whisper,parakeet,request_", [
+    ("open Safari and search for dume state trailer", "Tilu, open Safari and search for Doomsday trailer.",
+     "open Safari and search for Doomsday trailer"),
+    ("close call", "Hey Tillu, close Chrome.", "close Chrome"), ("scroll down", "scroll down", "scroll down"),
+    ("change the title to today", "Till we change the title to today.", "change the title to today"),
+    ("open the Downloads folder", "", ""), ("open the Downloads folder", "I had a lovely time in Leeds.", ""),
+])
+def test_the_better_wording_without_its_name(whisper, parakeet, request_):
+    assert reworded(whisper, parakeet) == request_
+
+
+def test_whisper_judges_the_name_and_parakeet_writes_the_request():
+    s = Speech("small.en", "en")
+    s.whisper = MagicMock(text=lambda audio, hint=None: "Tillu, close call")
+    s.scribe = MagicMock(text=lambda audio: "Hello, close Chrome.")
+    assert s.request(BLOCK) == "close Chrome" and s.text(BLOCK) == "Hello, close Chrome."
+    s.whisper = MagicMock(text=lambda audio, hint=None: "I had to close Chrome")
+    assert s.request(BLOCK) is None
+    s.whisper, s.scribe = MagicMock(text=lambda audio, hint=None: "Tillu, close Chrome"), None
+    assert s.request(BLOCK) == "close Chrome"
+
+
+def test_a_missing_parakeet_leaves_whisper(monkeypatch):
+    s = Speech("small.en", "en")
+    s.whisper = MagicMock(text=lambda audio, hint=None: "Tillu, close Chrome")
+    s.scribe = MagicMock(text=MagicMock(side_effect=OSError("not downloaded")))
+    assert s.request(BLOCK) == "close Chrome"
+    assert s.scribe is None and Speech("small", "te").scribe is None
+
+
+@pytest.mark.parametrize("whisper,parakeet,heard", [
+    ("close Chrome", "close crime", "close Chrome"), ("close crone", "close Chrome", "close Chrome"),
+    ("change the title to today in Obsidian", "change the title to today an Obsidian",
+     "change the title to today in Obsidian"),
+    ("search for dume state trailer on YouTube", "search for doomsday trailer on YouTube",
+     "search for doomsday trailer on YouTube"),
+    ("reply to pre-saying Friday", "reply to Priya saying Friday", "reply to Priya saying Friday"),
+])
+def test_the_wording_that_makes_sense_wins(whisper, parakeet, heard):
+    agent = Agent(FakeDriver(), FakeModel(), FakeUI(), Config())
+    s = Speech("small.en", "en", makes_sense=agent.makes_sense)
+    s.whisper = MagicMock(text=lambda audio, hint=None: f"Tillu, {whisper}" if hint else whisper)
+    s.scribe = MagicMock(text=lambda audio: f"Tilu, {parakeet}")
+    assert s.request(BLOCK) == heard
+    s.scribe = MagicMock(text=lambda audio: parakeet)
+    assert s.text(BLOCK) == heard

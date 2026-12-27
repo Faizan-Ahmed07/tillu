@@ -1,0 +1,436 @@
+"""Look, decide, check, act, look again."""
+
+from __future__ import annotations
+
+import difflib
+import json
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import apps, prompt, quick, safety, sight, web
+from .actions import ACT_SCHEMA, GUIDE_SCHEMA, MERGE_SCHEMA, Action, parse
+from .config import Config
+from .driver import UI, Driver, Element, Frame
+from .llm import Cancelled, ModelError, Ollama
+
+MOST_REPLACED = 300  # characters: longer than any title, shorter than most paragraphs
+ONE_LINE = 90  # points: a field no higher than this is a title or a value, even in large type over two lines
+ADDING = re.compile(r"\b(add|append|insert|continue|extend|at the end|after|before)\b", re.I)
+BROWSERS = {"safari", "google chrome", "firefox", "arc", "microsoft edge", "brave browser", "opera", "vivaldi", "chromium"}
+RETURN_KEEPS_IT = {"obsidian", "finder"}  # a new name counts in these only once Return is pressed
+
+
+@dataclass
+class Result:
+    ok: bool
+    text: str
+    steps: list[str] = field(default_factory=list)
+    stopped: bool = False
+
+
+def snap(action: Action, frame: Frame) -> tuple[float, float, str]:
+    """Aim at the control macOS reports when it clearly is the one the model named.
+
+    Small models read labels better than they place points. The name has to match exactly one control, and the
+    model's own point has to be on or near it, so a wrong name cannot drag a good click across the screen.
+    """
+    px, py = frame.to_screen(action.x, action.y)
+    if action.kind == "type" and (field := _text_named(action.target, frame, px, py)):
+        return *field.rect.center, field.label or " ".join(field.value.split())[:60]
+    under = [e for e in frame.elements if e.rect.contains(px, py)]
+    here = min(under, key=lambda e: e.rect.w * e.rect.h, default=None)
+    want = action.target.lower().strip(" .\"'“”")
+    if want:
+        named = [e for e in frame.elements if _same_name(want, e)]
+        near = [e for e in named if _distance(e, px, py) <= 0.06 * frame.bounds.w]
+        if here in named:
+            near = [here]
+        if len(near) == 1:
+            x, y = near[0].rect.center
+            # In a wide field or row, keep the exact point: one end may have been chosen on purpose.
+            if near[0] is here and near[0].rect.w > 0.25 * frame.bounds.w:
+                x, y = px, py
+            return x, y, near[0].label
+    return px, py, here.label if here else ""
+
+
+def _text_named(target: str, frame: Frame, x: float, y: float) -> Element | None:
+    """The one-line text called or saying `target`, when the model aimed at something else of that name.
+
+    A note's title and its entry in the sidebar say the same. Only one of them can be typed in.
+    """
+    texts = [e for e in frame.elements if "text" in e.role and not e.secure]
+    if any(e.rect.contains(x, y) for e in texts):
+        return None  # already aimed at text
+    want = target.lower().strip(" .\"'“”")
+    named = [e for e in texts if want and e.rect.h <= ONE_LINE and _same_name(want, e)]
+    return min(named, key=lambda e: _distance(e, x, y), default=None)
+
+
+def _same_name(want: str, e: Element) -> bool:
+    label = e.label.lower().strip()
+    if not label and "text" in e.role:  # editable titles often have a value but no name
+        label = e.value.lower().strip()
+    if not label:
+        return False
+    return label == want or (len(label) > 2 and label in want) or difflib.SequenceMatcher(None, want, label).ratio() > 0.85
+
+
+def _distance(e: Element, x: float, y: float) -> float:
+    r = e.rect
+    return max(r.x - x, 0, x - r.x - r.w) + max(r.y - y, 0, y - r.y - r.h)
+
+
+class Agent:
+    def __init__(self, driver: Driver, llm: Ollama, ui: UI, cfg: Config, log_dir: Path | None = None,
+                 settle: float = 1.5):
+        self.driver, self.llm, self.ui, self.cfg, self.log_dir, self.settle = driver, llm, ui, cfg, log_dir, settle
+        self._cancel = threading.Event()
+        self.stop_reason = ""
+        self.request = ""  # everything the user said about this task
+        self._amend_until = 0.0
+        self._sent = False
+        self._typed: tuple[str, float, float] | None = None  # the last text typed, and where
+        self.acting = False  # true only while taking over the pointer would be a conflict
+        self.last: tuple[str, list[str], str] | None = None  # the unfinished task, its steps, and the user's own words
+        self._log = None
+
+    # --- control ---
+
+    def stop(self, reason: str = "Stopped.", listening: bool = False) -> None:
+        """Stop the task. With `listening`, the next request is treated as a change to it."""
+        self.stop_reason = reason
+        self._amend_until = time.monotonic() + 60 if listening else 0.0
+        self._cancel.set()
+
+    def _check(self) -> None:
+        if self._cancel.is_set():
+            raise Cancelled
+
+    def run(self, request: str, guide: bool | None = None) -> Result:
+        self._cancel.clear()
+        self.stop_reason = ""
+        amending, self._amend_until = time.monotonic() < self._amend_until, 0.0
+        self.request = request
+        self._typed = None
+        self._open_log(request)
+        steps: list[str] = []
+        try:
+            if quick.normalise(request) in quick.CONTINUE and self.last:
+                request, steps, self.request = self.last
+                amending = False
+            action = quick.match(request)
+            if guide or (guide is None and quick.is_guide(request)):
+                result = self._guide(request)
+            elif (place := web.visit(quick.normalise(request))) and not self._is_app(place):
+                result = self._visit(request, place, steps)
+            elif action:
+                result = self._quick(request, action)
+            else:
+                if amending and self.last:
+                    before, steps, said = self.last
+                    self.request = f"{said}\n{request}"  # safety checks use the user's words, not the model's
+                    request = self._merge(before, request)
+                self.last = (request, steps, self.request)
+                self._go_to_app(request, steps)
+                result = self._act(request, steps)
+        except Cancelled:
+            result = Result(False, self.stop_reason or "Stopped.", steps, stopped=True)
+        except (ModelError, OSError) as e:
+            result = Result(False, str(e), steps)
+        finally:
+            self.acting = False
+        self._write(result=result.text, ok=result.ok)
+        if self._log:
+            self._log.close()
+            self._log = None
+        self.ui.finished(result.text, result.ok)
+        return result
+
+    def makes_sense(self, text: str) -> int:
+        """Score a request: 2 for a command that needs no model, 1 if it names an installed app, 0 otherwise."""
+        have = self.driver.apps()
+        action = quick.match(text)
+        if action and action.text and action.kind in {"open_app", "quit_app"}:
+            try:
+                apps.find(action.text, have)
+            except LookupError:
+                action = None
+        if action or web.visit(quick.normalise(text)):
+            return 2
+        return 1 if apps.meant(text, have) else 0
+
+    def _merge(self, before: str, change: str) -> str:
+        """Turn a request and a change to it into one plain request, which small models follow more reliably."""
+        raw = self.llm.chat(prompt.MERGE, f'"{before}", then "{change}"', None, MERGE_SCHEMA, self._cancel.is_set)
+        merged = str(raw.get("request", "")).strip() or change
+        self._write(before=before, change=change, merged=merged)
+        self.ui.status(f"“{merged}”")
+        return merged
+
+    # --- modes ---
+
+    def _guide(self, request: str) -> Result:
+        self.ui.status("Looking…")
+        frame = self.driver.frame()
+        raw = self.llm.chat(prompt.GUIDE, prompt.user_message(request, frame, [], []), frame.image, GUIDE_SCHEMA,
+                            self._cancel.is_set)
+        answer = str(raw.get("answer", "")).strip() or "I don't see that on this screen."
+        marks = []
+        for m in raw.get("marks", []):
+            x, y, _ = snap(Action("click", target=str(m["label"]), x=m["x"], y=m["y"]), frame)
+            marks.append((x, y, str(m["label"])))
+        self._write(guide=raw)
+        self.ui.marks(marks, answer)
+        return Result(True, answer)
+
+    def _is_app(self, place: web.Visit) -> bool:
+        """ "Open ChatGPT" means the app when there is one."""
+        return not (place.query or place.browser) and place.site in {n.lower() for n in self.driver.apps()}
+
+    def _visit(self, request: str, place: web.Visit, steps: list[str]) -> Result:
+        self.request += f"\n{place.url}"  # built from the user's words, so it counts as named
+        self._perform(Action("open_url", text=place.url, browser=place.browser), self.driver.frame())
+        steps.append(place.said)
+        if not place.rest:
+            return Result(True, place.said, steps)
+        self._cancel.wait(self.settle)  # give the page a moment to load before the first screenshot
+        task = f"{place.rest}\nThe page for it is open: {place.said}"
+        self.last = (task, steps, self.request)
+        return self._act(task, steps)
+
+    def _go_to_app(self, request: str, steps: list[str]) -> None:
+        """Bring the app that the request names to the front, without asking the model."""
+        name = apps.meant(request, self.driver.apps())
+        if name is None or steps:  # resuming, so stay where the task left off
+            return
+        frame = self.driver.frame()
+        if frame.app.lower() != name.lower():
+            steps.append(self._perform(Action("open_app", text=name), frame))
+
+    def _quick(self, request: str, action: Action) -> Result:
+        frame = self.driver.frame()
+        if action.kind == "quit_app" and not action.text:  # "quit this app"
+            action.text = frame.app
+            self.request += f"\n{frame.app}"
+        try:
+            done = self._perform(action, frame)
+        except LookupError as e:
+            if action.kind in {"open_app", "quit_app"}:  # not an app, so let the model look at the screen
+                steps: list[str] = []
+                self.last = (request, steps, self.request)
+                return self._act(request, steps)
+            return Result(False, str(e))
+        return Result(not done.startswith("Not done"), done, [done])
+
+    def _act(self, task: str, steps: list[str]) -> Result:
+        last_key, repeats, still = None, 0, False
+        errors = 0
+        told = False  # the model was told that the text is already typed
+        notes: list[str] = []
+        for _ in range(self.cfg.max_steps):
+            self._check()
+            self.ui.status("Thinking…")
+            frame = self.driver.frame()
+            t0 = time.monotonic()
+            try:
+                raw = self.llm.chat(prompt.ACT, prompt.user_message(task, frame, steps, notes), frame.image, ACT_SCHEMA,
+                                    self._cancel.is_set, self._show_thought)
+                action = parse(raw)
+            except ValueError as e:
+                errors += 1
+                if errors >= 3:
+                    return Result(False, f"The model kept writing actions I could not use ({e}).", steps)
+                notes = [f"Your last reply was not usable: {e}"]
+                continue
+            self._write(action=raw, seconds=round(time.monotonic() - t0, 2), stats=self.llm.last_stats)
+            notes = []
+            if action.kind == "done":
+                self.last = None
+                return Result(True, action.text or "Done.", steps)
+            if action.kind == "ask":
+                answer = self.ui.ask(action.text)
+                self._check()
+                if not answer:
+                    return Result(False, "Waiting for your answer. Ask me again when you're ready.", steps)
+                steps.append(f"Asked: {action.text} The user answered: {answer}")
+                continue
+            if self._typed_already(action, frame):
+                if told:
+                    return Result(True, f"“{action.text.strip()}” is in place.", steps)
+                told = True
+                notes = [f"“{action.text.strip()}” is typed there already. If every part of the task is done, use done."]
+                continue
+            key = action.signature()
+            repeats = repeats + 1 if key == last_key and still else 0
+            last_key = key
+            if repeats >= 2:
+                return Result(False, f"I'm stuck: “{action.describe()}” changes nothing. What should I try?", steps)
+            try:
+                outcome = self._perform(action, frame)
+            except LookupError as e:
+                outcome = f"{action.describe()}: failed, {e}"
+            except Cancelled:
+                if self._sent:  # it was carried out, so "continue" must not repeat it
+                    steps.append(action.describe())
+                raise
+            if outcome.startswith("Not done"):
+                return Result(False, outcome, steps)
+            notes = []
+            if action.kind != "wait" and sight.unchanged(self.driver.peek(), frame.fingerprint):
+                ready = action.kind == "click" and self.driver.focus() is not None
+                outcome += " (the text there is ready for you to type)" if ready else " (the screen did not change)"
+                still = True
+                if action.kind == "click" and not ready:
+                    notes = ["That click changed nothing, so do something else. To change a text, use type on it."]
+            else:
+                still = False
+            steps.append(outcome)
+        return Result(False, f"Stopped after {self.cfg.max_steps} steps. Say “continue” to go on.", steps)
+
+    # --- one action ---
+
+    def _perform(self, a: Action, frame: Frame) -> str:
+        self._sent = False
+        what = a.describe()
+        x = y = 0.0
+        label = ""
+        if a.points:
+            x, y, label = snap(a, frame) if a.kind != "scroll" else (*frame.to_screen(a.x, a.y), "")
+        if a.kind == "type" and (why := self._typing_problem(x, y, frame)):
+            return f"Not done: {why}."
+        verdict = safety.check(a, frame, self.cfg, label, self.request)
+        self._write(verdict=verdict.decision, reason=verdict.reason, at=[round(x), round(y)], element=label)
+        if verdict.decision == safety.BLOCK:
+            return f"Not done: {verdict.reason}."
+        if a.points:
+            self.ui.aim(x, y, label or a.target)
+        if verdict.decision == safety.ASK:
+            self.ui.status("Waiting for your OK")
+            if not self.ui.confirm(f"{what}?\n{verdict.reason[:1].upper()}{verdict.reason[1:]}."):
+                self._check()
+                return f"Not done: you said no to “{what}”."
+            self._check()
+        self.ui.status(what)
+        self._check()
+        self.acting = True
+        try:
+            came_of_it = self._send(a, x, y, frame)
+            self._sent = True
+        finally:
+            self.acting = False
+        self._settle()
+        return came_of_it or a.describe()
+
+    def _send(self, a: Action, x: float, y: float, frame: Frame) -> str | None:
+        """Carry out the action. Returns a description of the outcome when it differs from the request."""
+        d = self.driver
+        if a.kind in {"click", "double_click", "right_click"}:
+            d.click(x, y, "right" if a.kind == "right_click" else "left", 2 if a.kind == "double_click" else 1)
+        elif a.kind == "type":
+            return self._type(a, x, y, frame)
+        elif a.kind == "press":
+            d.press(list(a.keys))
+        elif a.kind == "scroll":
+            d.scroll(x, y, a.direction, 10)
+        elif a.kind == "drag":
+            d.drag(x, y, *frame.to_screen(a.to_x, a.to_y))
+        elif a.kind == "open_app":
+            a.text = d.open_app(a.text)
+        elif a.kind == "quit_app":
+            return d.quit_app(a.text)
+        elif a.kind == "open_url":
+            d.open_url(a.text, a.browser)
+        elif a.kind == "wait":
+            self._cancel.wait(1.5)
+
+    def _type(self, a: Action, x: float, y: float, frame: Frame) -> str | None:
+        """Type into a field. The field itself decides between replacing and adding, since small models confuse the two."""
+        d = self.driver
+        d.click(x, y)
+        time.sleep(0.15)
+        self._check()
+        if why := d.typing_blocked():  # the click may have landed in a password field
+            raise LookupError(why)
+        field = d.focus()
+        holds = field.value.strip() if field else ""
+        one_line = field is not None and field.rect.h <= ONE_LINE
+        replace = a.replace or (one_line and holds != "" and not ADDING.search(self.request))
+        text, enter, old = a.text, a.enter, ""
+        if one_line and "\n" in text:
+            enter, text = enter or text.endswith("\n"), " ".join(text.split())
+        if replace:
+            # A triple click selects one line or paragraph. Cmd+A could select a whole document.
+            d.click(x, y, count=3)
+            time.sleep(0.15)
+            old = (d.selected() or "").strip()
+            if len(old) > MOST_REPLACED:
+                raise LookupError("that selected a whole passage, not a title or a field")
+            enter = enter or (one_line and frame.app.lower() in RETURN_KEEPS_IT)
+        elif holds:
+            d.press(["cmd", "down"])  # move to the end first
+            if not one_line and not text.startswith("\n"):
+                self._new_line(frame.app)
+        if text:
+            d.type_text(text)
+        elif replace:
+            d.press(["delete"])
+        if enter:
+            time.sleep(0.05)
+            d.press(["enter"])
+        self._typed = (a.text.strip(), x, y)
+        return f"Changed “{old[:60]}” to “{text}”" if old else None
+
+    def _new_line(self, app: str) -> None:
+        """Start a new line, except where Return runs a command or sends a message."""
+        if app.lower() in safety.CHAT_APPS or app.lower() in {n.lower() for n in self.cfg.ask_in_apps}:
+            return
+        self.driver.press(["shift", "enter"] if app.lower() in BROWSERS else ["enter"])  # it may be a chat
+
+    def _typed_already(self, a: Action, frame: Frame) -> bool:
+        if a.kind != "type" or not a.text.strip() or self._typed is None:
+            return False
+        text, x, y = self._typed
+        nx, ny, _ = snap(a, frame)
+        return a.text.strip() == text and abs(nx - x) < 60 and abs(ny - y) < 60
+
+    def _typing_problem(self, x: float, y: float, frame: Frame) -> str:
+        if any(e.secure and e.rect.contains(x, y) for e in frame.elements):
+            return "that is a password field, and I never type in those"
+        return ""
+
+    def _settle(self) -> None:
+        """Wait until the screen stops changing, so the next look is not mid-animation."""
+        deadline = time.monotonic() + self.settle
+        before = None
+        while time.monotonic() < deadline:
+            if self._cancel.wait(0.12):
+                raise Cancelled
+            now = self.driver.peek()
+            if before is not None and sight.settled(now, before):
+                return
+            before = now
+
+    # --- reporting ---
+
+    def _show_thought(self, partial: str) -> None:
+        head = '"thought":'
+        at = partial.replace('": "', '":"').find(head)
+        if at >= 0:
+            text = partial.replace('": "', '":"')[at + len(head):].lstrip(' "').split('"')[0]
+            if text:
+                self.ui.status(text)
+
+    def _open_log(self, request: str) -> None:
+        if self.log_dir:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            self._log = (self.log_dir / time.strftime("%Y%m%d-%H%M%S.jsonl")).open("a")
+            self._write(request=request, model=self.llm.model)
+
+    def _write(self, **data) -> None:
+        if self._log:
+            self._log.write(json.dumps({"t": round(time.time(), 2), **data}, ensure_ascii=False) + "\n")
+            self._log.flush()

@@ -1,0 +1,71 @@
+# Installs and uses Tillu on a cloud Mac. Runs on demand from the Actions tab, or on a push to the "mac-check" branch.
+name: Mac check
+on:
+  workflow_dispatch:
+  push:
+    branches: [mac-check]
+concurrency:
+  group: mac-check
+  cancel-in-progress: true
+permissions:
+  contents: write # to leave its screenshots and log on the branch "mac-check-results"
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install, with the 4B screen model
+        run: |
+          mkdir -p out
+          sw_vers | tee out/system.txt; sysctl -n machdep.cpu.brand_string hw.memsize | tee -a out/system.txt
+          # Keep the microphone prompt away until the end, because it would take the keyboard focus.
+          mkdir -p ~/.config/tillu && echo "listen = false" > ~/.config/tillu/config.toml
+          yes | bash install.sh --model hf.co/mradermacher/Holo-3.1-4B-GGUF:Q4_K_M > out/install.txt 2>&1 || test ${PIPESTATUS[1]} = 0
+          tail -30 out/install.txt
+      - name: Unit tests
+        if: always()
+        run: uv run pytest -q 2>&1 | tail -30 | tee out/pytest.txt
+      - name: Use the Mac for real
+        if: always()
+        timeout-minutes: 4
+        run: |
+          pkill -x Tillu || true
+          defaults write -g NSAutomaticSpellingCorrectionEnabled -bool false
+          uv run --no-dev python evals/mac_check.py out 2>&1 | tee out/mac.txt
+      - name: A real task with the real model
+        if: always()
+        timeout-minutes: 8
+        run: |
+          echo hello > /tmp/note.txt; open -a TextEdit /tmp/note.txt; sleep 3
+          (sleep 400; pkill -INT -f "tillu do") &
+          (for i in $(seq 9); do sleep 40; screencapture -x out/task-$i.png; done) &
+          { time yes | PYTHONUNBUFFERED=1 uv run --no-dev tillu do "In TextEdit, choose Make Rich Text from the Format menu"; } 2>&1 | tee out/task.txt
+          screencapture -x out/task.png; cat ~/Library/Logs/Tillu/2*.jsonl | tee -a out/task.txt
+      - name: Chrome and Obsidian
+        if: always()
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          defaults delete com.apple.TextEdit 2>/dev/null || true
+          ls /Applications | grep -iE "chrome|obsidian" || true
+          brew install --cask obsidian 2>&1 | tail -3
+          # Skip the first-launch confirmation.
+          sudo xattr -dr com.apple.quarantine /Applications/Obsidian.app "/Applications/Google Chrome.app" || true
+          pkill -x Tillu || true
+          uv run --no-dev python evals/mac_apps.py out 2>&1 | tee out/apps.txt || bad=1
+          uv run --no-dev python evals/mac_apps.py out --model 2>&1 | tee out/apps-model.txt || bad=1
+          tail -n 40 $(ls -t ~/Library/Logs/Tillu/2*.jsonl | head -1) > out/apps-model.jsonl
+          exit ${bad:-0}
+      - name: The app itself
+        if: always()
+        run: |
+          sed -i "" /listen/d ~/.config/tillu/config.toml; pkill -x Tillu || true; sleep 1; open ~/Applications/Tillu.app; sleep 8
+          { codesign -dv ~/Applications/Tillu.app; pgrep -fl Tillu; cat ~/Library/Logs/Tillu/app.log; } 2>&1 | tee out/app.txt
+          screencapture -x out/app.png || true
+      - name: Leave the results on a branch
+        if: always()
+        run: |
+          cd out && git init -q -b mac-check-results && git add -A
+          git -c user.name=mac-check -c user.email=mac-check@users.noreply.github.com commit -qm "Mac check of ${GITHUB_SHA::7}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" mac-check-results

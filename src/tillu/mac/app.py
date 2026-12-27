@@ -1,0 +1,413 @@
+"""The menu bar app: say its name, or hold the talk key, and speak. Or tap the key and type."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import threading
+import time
+
+import objc
+import Quartz
+from AppKit import (
+    NSApplication,
+    NSApplicationActivationPolicyAccessory,
+    NSImage,
+    NSMenu,
+    NSMenuItem,
+    NSObject,
+    NSStatusBar,
+    NSVariableStatusItemLength,
+)
+from PyObjCTools import AppHelper
+
+from .. import config, quick
+from ..agent import Agent, Result
+from ..config import LOG_DIR, Config
+from ..llm import ModelError, Ollama
+from ..voice import Mic, Recorder, Speech
+from ..wake import Detector, Listener
+from . import capture, permissions
+from .driver import MacDriver
+from .overlay import Overlay, Panels
+from .tap import EventTap
+
+log = logging.getLogger("tillu")
+
+
+class MacUI:
+    """Called from the agent's thread. Hands everything to the main thread, and waits only for answers."""
+
+    def __init__(self, app: TilluApp):
+        self.app = app
+        self.waiting = False  # a panel is open, so the keyboard and mouse are yours
+        self._answer: threading.Event | None = None
+
+    def status(self, text):
+        AppHelper.callAfter(self.app.overlay.caption, text)
+
+    def aim(self, x, y, label):
+        AppHelper.callAfter(self.app.overlay.aim, x, y, label)
+        threading.Event().wait(0.28)  # let the pointer arrive before the action
+
+    def marks(self, marks, text):
+        AppHelper.callAfter(self.app.overlay.mark, marks)
+
+    def finished(self, text, ok):
+        AppHelper.callAfter(self.app.finished, text, ok)
+
+    def confirm(self, question):
+        return bool(self._wait(lambda done: self.app.panels.open_card(self.app.bounds, question, done)))
+
+    def ask(self, question):
+        self.status(question)
+        hint = "Type your answer, or hold the talk key"
+        return self._wait(lambda done: self.app.panels.open_bar(self.app.bounds, hint, done))
+
+    def _wait(self, opener):
+        box, self._answer, self.waiting = [], threading.Event(), True
+
+        def done(value):
+            box.append(value)
+            self._answer.set()
+
+        AppHelper.callAfter(opener, done)
+        self._answer.wait()
+        self.app.grace_until = time.monotonic() + 0.8
+        self.waiting = False
+        time.sleep(0.2)  # give the keyboard focus back to the app behind
+        return box[0] if box else None
+
+    def release(self):
+        if self._answer is not None:
+            self._answer.set()
+
+
+class TilluApp(NSObject):
+    def initWithConfig_(self, cfg: Config):
+        self = objc.super(TilluApp, self).init()
+        if self is None:
+            return None
+        self.cfg = cfg
+        self.bounds = None
+        self.busy = False
+        self.recording = False
+        self.speech = None
+        self.listener = None
+        self.cut_in = False  # a task was stopped by the name, before Whisper confirmed it
+        self.grace_until = 0.0  # ignore the mouse for a moment after an answer
+        return self
+
+    def applicationDidFinishLaunching_(self, _note):
+        self.overlay = Overlay()
+        self.panels = Panels.alloc().init()
+        self.build_menu()
+        self.mic = Mic(self.cfg.microphone, lambda text: AppHelper.callAfter(self.no_microphone, text))
+        self.recorder = Recorder(self.mic)
+        self.ui = MacUI(self)
+        self.driver = MacDriver(self.cfg)
+        llm = Ollama(self.cfg.ollama_url, self.cfg.model, self.cfg.context)
+        self.agent = Agent(self.driver, llm, self.ui, self.cfg, LOG_DIR)
+        self.transcriber = Speech(self.cfg.whisper_model, self.cfg.language, self.cfg.accurate, self.agent.makes_sense)
+        _, self.bounds = capture.display_under_pointer()
+        self.overlay.cover(self.bounds)
+        missing = permissions.missing(prompt=True)
+        self.tap = EventTap(self.cfg.hotkey, lambda what: AppHelper.callAfter(self.hotkey, what), self.escape, self.takeover,
+                            self.watching)
+        if not self.tap.start():
+            missing = missing or ["Accessibility"]
+        if missing:
+            self.overlay.caption(f"Tillu needs {' and '.join(missing)}. Turn it on in System Settings > "
+                                 "Privacy & Security, then quit and open Tillu again.", linger=30)
+        else:
+            say = "Say “Tillu” and what you want, or hold" if self.cfg.listen else "Hold"
+            self.overlay.caption(f"Ready. {say} {self.key_name()} to talk. Tap it to type.", linger=6)
+        threading.Thread(target=self.warm, daemon=True).start()
+        if self.cfg.listen:
+            self.set_listening(True)
+
+    @objc.python_method
+    def key_name(self):
+        names = {"ctrl": "Control", "cmd": "Command", "alt": "Option"}
+        return "+".join(names.get(k, k.title()) for k in self.cfg.hotkey.split("+"))
+
+    @objc.python_method
+    def warm(self):
+        try:
+            self.transcriber.load()
+        except Exception as e:
+            log.warning("speech model: %s", e)
+            AppHelper.callAfter(self.overlay.caption, "The speech model is missing. Run: tillu setup", 12)
+        try:
+            self.agent.llm.warm()
+        except ModelError as e:
+            AppHelper.callAfter(self.overlay.caption, str(e), 15)
+
+    # --- menu ---
+
+    @objc.python_method
+    def build_menu(self):
+        self.item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
+        icon = NSImage.imageWithSystemSymbolName_accessibilityDescription_("cursorarrow.rays", "Tillu")
+        if icon is not None:
+            self.item.button().setImage_(icon)
+        else:
+            self.item.button().setTitle_("Tillu")
+        menu = NSMenu.alloc().init()
+        for title, action in (("Ask…", "menuAsk:"), ("Stop", "menuStop:"), (None, None),
+                              ("Listen for “Tillu”", "menuListen:"), ("Speak answers", "menuSpeak:"),
+                              ("Open logs", "menuLogs:"), (None, None), ("Quit Tillu", "menuQuit:")):
+            if title is None:
+                menu.addItem_(NSMenuItem.separatorItem())
+                continue
+            entry = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
+            entry.setTarget_(self)
+            if action in ("menuSpeak:", "menuListen:"):
+                entry.setState_(int(self.cfg.speak if action == "menuSpeak:" else self.cfg.listen))
+            menu.addItem_(entry)
+        self.item.setMenu_(menu)
+
+    def menuAsk_(self, _s):
+        self.type_request()
+
+    def menuStop_(self, _s):
+        self.stop("Stopped.")
+
+    def menuSpeak_(self, sender):
+        self.cfg.speak = not self.cfg.speak
+        sender.setState_(int(self.cfg.speak))
+
+    def menuListen_(self, sender):
+        self.cfg.listen = not self.cfg.listen
+        config.save("listen", self.cfg.listen)
+        sender.setState_(int(self.cfg.listen))
+        self.set_listening(self.cfg.listen)
+
+    def menuLogs_(self, _s):
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["/usr/bin/open", str(LOG_DIR)])
+
+    def menuQuit_(self, _s):
+        self.stop("Stopped.")
+        NSApplication.sharedApplication().terminate_(None)
+
+    # --- hands-free ---
+
+    @objc.python_method
+    def set_listening(self, on: bool):
+        if self.listener is not None:
+            self.mic.remove(self.listener.hear)
+            self.listener.stop()
+            self.listener = None
+        if on:
+            self.listener = Listener(Detector(), lambda: AppHelper.callAfter(self.woken), self.request_heard,
+                                     self.cfg.sensitivity)
+            self.listener.start()
+            self.mic.add(self.listener.hear)
+
+    @objc.python_method
+    def no_microphone(self, why: str):
+        self.overlay.caption(f"No microphone, so I can't hear you. I'll keep trying. ({why})", 8)
+
+    @objc.python_method
+    def woken(self):
+        """The detector heard the name. Show it and pause the task until Whisper confirms."""
+        if self.recording or locked():
+            self.listener.forget()
+            return
+        if self.panels.card is not None:
+            return  # only "stop" counts here, see `named`
+        self.hush()
+        if self.busy and not self.ui.waiting:
+            self.stop("Stopped, listening.", listening=True)
+            self.cut_in = True
+        self.overlay.cover(self.current_bounds())
+        self.overlay.listen(lambda: self.listener.level if self.listener else 0.0)
+
+    @objc.python_method
+    def request_heard(self, audio):
+        """Called on the listener's thread, which must keep up with the microphone, so transcribe on another."""
+        def work():
+            try:
+                request = self.transcriber.request(audio)
+            except Exception as e:
+                log.warning("speech: %s", e)
+                request = None
+            AppHelper.callAfter(self.named, request)
+
+        if not self.recording:
+            threading.Thread(target=work, daemon=True).start()
+
+    @objc.python_method
+    def named(self, request: str | None):
+        """`request` is what followed the name, or None when it was not the name after all."""
+        cut_in, self.cut_in = self.cut_in, False
+        if self.recording:
+            return
+        if self.panels.card is not None:  # approve with the mouse, never by voice
+            if request is not None and quick.normalise(request) in quick.STOP:
+                self.stop("Stopped.")
+            return
+        showing = self.overlay.level_source is not None  # false when the detector was unsure
+        if showing:
+            self.overlay.listen(None)
+        if request:
+            if self.busy and not self.ui.waiting:
+                self.stop("Stopped, listening.", listening=True)
+            self.overlay.cover(self.current_bounds())
+            self.heard(request)
+        elif request is None and cut_in:
+            self.submit("continue")
+        elif cut_in:
+            self.overlay.caption("Stopped. Say “Tillu, continue” to go on.", 6)
+        elif self.ui.waiting:
+            self.overlay.caption("I'm still waiting for your answer.")
+        elif showing:
+            self.overlay.hide()
+
+    # --- talk key ---
+
+    @objc.python_method
+    def hotkey(self, what: str):
+        self.hush()
+        if what == "press":
+            if self.busy and not self.ui.waiting:
+                self.stop("Stopped, listening.", listening=True)
+            if self.panels.card is not None:
+                return  # approve with the mouse, never by voice: anything playing aloud could say "do it"
+            if self.listener is not None:
+                self.listener.paused = True
+            self.recorder.start()
+            self.recording = True
+            self.overlay.cover(self.current_bounds())
+            self.overlay.listen(lambda: self.recorder.level)
+        elif self.recording:
+            self.recording = False
+            audio = self.recorder.stop()
+            if self.listener is not None:
+                self.listener.paused = False
+            self.overlay.listen(None)
+            if what == "tap":
+                self.overlay.hide()
+                if self.panels.bar is None:
+                    self.type_request()
+                return
+            self.overlay.caption("…")
+            threading.Thread(target=self.transcribe, args=(audio,), daemon=True).start()
+
+    @objc.python_method
+    def current_bounds(self):
+        if not self.busy:
+            _, self.bounds = capture.display_under_pointer()
+        return self.bounds
+
+    @objc.python_method
+    def transcribe(self, audio):
+        try:
+            text = self.transcriber.text(audio)
+        except Exception as e:
+            AppHelper.callAfter(self.overlay.caption, f"Could not transcribe that: {e}", 8)
+            return
+        AppHelper.callAfter(self.heard, text)
+
+    @objc.python_method
+    def heard(self, text: str):
+        if not text:
+            self.overlay.caption("I didn't catch that.", 3)
+        elif self.panels.bar is not None:
+            self.panels.close_bar(text)
+        else:
+            self.submit(text)
+
+    @objc.python_method
+    def type_request(self):
+        if self.busy:
+            self.stop("Stopped, listening.", listening=True)
+        self.panels.open_bar(self.current_bounds(), "What should I do?", lambda text: text and self.submit(text))
+
+    # --- running ---
+
+    @objc.python_method
+    def submit(self, text: str):
+        if quick.normalise(text) in quick.STOP:
+            self.stop("Stopped.")
+            self.overlay.caption("Stopped.", 2)
+            return
+        if self.busy:  # the previous task is still finishing
+            AppHelper.callLater(0.1, self.submit, text)
+            return
+        self.busy = True
+        self.grace_until = time.monotonic() + 0.8
+        self.driver.new_task()
+        self.bounds = self.driver.display[1]
+        self.overlay.cover(self.bounds)
+        self.overlay.mark([])
+        self.overlay.caption(f"“{text}”")
+        threading.Thread(target=self.work, args=(text,), daemon=True).start()
+
+    @objc.python_method
+    def work(self, text: str) -> Result | None:
+        try:
+            return self.agent.run(text)
+        except Exception as e:
+            log.exception("task failed")
+            self.ui.finished(f"Something broke: {e}", False)
+
+    @objc.python_method
+    def finished(self, text: str, ok: bool):
+        self.busy = False
+        self.overlay.view.pointer = None
+        if self.overlay.level_source is None:  # otherwise the user is speaking, having interrupted this task
+            self.overlay.caption(text, linger=max(4, min(14, len(text) / 12)))
+        if self.cfg.speak and self.overlay.level_source is None:
+            self.speech = subprocess.Popen(["/usr/bin/say", "--", text])
+
+    @objc.python_method
+    def hush(self):
+        if self.speech is not None and self.speech.poll() is None:
+            self.speech.terminate()
+        self.speech = None
+
+    @objc.python_method
+    def stop(self, why: str, listening: bool = False):
+        self.hush()
+        self.agent.stop(why, listening)
+        self.panels.close_card(False)
+        self.panels.close_bar(None)
+        self.ui.release()
+
+    # --- from the event tap's thread ---
+
+    @objc.python_method
+    def escape(self) -> bool:
+        """Swallow Escape only when it stopped something, so it still works everywhere else."""
+        if self.busy and not self.ui.waiting:
+            self.agent.stop("Stopped.")
+            return True
+        if self.overlay.timer is not None and not self.ui.waiting and self.panels.bar is None:
+            AppHelper.callAfter(self.hush)
+            AppHelper.callAfter(self.overlay.hide)
+        return False
+
+    @objc.python_method
+    def watching(self, kind: str) -> bool:
+        """Moving the mouse while the model thinks is fine. A click or a key is not, nor is a tug while it acts."""
+        return (self.busy and not self.ui.waiting and time.monotonic() > self.grace_until
+                and (kind != "move" or self.agent.acting))
+
+    @objc.python_method
+    def takeover(self):
+        self.agent.stop("You took over, so I stopped. Say “continue” to carry on.")
+
+
+def locked() -> bool:
+    session = Quartz.CGSessionCopyCurrentDictionary()
+    return bool(session and session.get("CGSSessionScreenIsLocked"))
+
+
+def main(cfg: Config) -> None:
+    app = NSApplication.sharedApplication()
+    app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+    delegate = TilluApp.alloc().initWithConfig_(cfg)
+    app.setDelegate_(delegate)
+    AppHelper.runEventLoop(installInterrupt=True)

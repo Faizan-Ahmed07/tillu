@@ -1,0 +1,115 @@
+# Tillu
+
+**Say "Tillu, open Safari" and your Mac does it.** Tillu is a voice assistant that sees your screen, clicks and types for
+you. It runs entirely on your own Mac with open models: no account, no API key, no cloud, no cost per request.
+
+| Say this | What happens |
+|---|---|
+| "Tillu, open Safari and search YouTube for lofi beats" | Opens YouTube's results in Safari |
+| "Tillu, close Chrome" | Quits it politely, so it can still ask about unsaved work |
+| "Tillu, change the title to Today in Obsidian" | Goes to Obsidian and renames the note |
+| "Tillu, add buy milk to this note" | Types it on a new line at the end |
+| "Tillu, where do I change the battery settings?" | Points at the place and explains. Questions never click |
+| "Tillu, stop" | Stops whatever it is doing |
+
+## What you need
+
+| | Minimum |
+|---|---|
+| Mac | Apple silicon, M1 or later |
+| macOS | 14 Sonoma or later |
+| Memory | 16 GB. With 24 GB or more it picks a larger model |
+| Free disk space | 11 GB |
+
+## Install
+
+```bash
+git clone https://github.com/tarunpatnala/tillu ~/tillu && cd ~/tillu && bash install.sh
+```
+
+The installer asks before it adds anything, downloads the models and builds the app. Then:
+
+1. Allow the microphone when macOS asks.
+2. Turn on Tillu in System Settings > Privacy & Security, under **Screen & System Audio Recording** and **Accessibility**.
+3. Quit Tillu from the menu bar and open it again.
+
+Keep the folder out of Desktop, Documents and Downloads, because macOS guards those. Stuck? See
+[settings and troubleshooting](docs/settings.md).
+
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+  <img src="docs/images/how-it-works-light.svg" alt="You speak. A wake word detector and speech to text hear the request. Plain code or a vision model decides what to do. A safety check passes each action before the mouse, keyboard or an app carries it out.">
+</picture>
+
+All of it runs on your Mac. Simple commands skip the vision model, so they take a second or two. Anything that needs the
+screen goes round a loop: take a screenshot, pick one action, check that it is safe, do it, and look again.
+
+## Use
+
+| | |
+|---|---|
+| Say **"Tillu"** and what you want | It starts when you stop talking |
+| Hold **Control+Space** and speak | The same without the name, for noisy rooms |
+| Tap **Control+Space** | Opens a box to type in |
+| Say **"Tillu"** while it works | It stops and listens. Say what to change and it carries on from there |
+| **Escape**, or grab the mouse | Stops it. "Tillu, continue" resumes |
+
+Name the app when it is not the one in front ("… in Obsidian"), and the site when you search ("search YouTube for …").
+
+## Safety and privacy
+
+- **Risky actions wait for your click:** sending, deleting, paying, installing, signing out, permission windows, and more.
+  Your voice cannot approve them, because a video playing aloud could say "do it".
+- **It never types in password fields** and never acts in password managers.
+- **These checks are code, not instructions to the model,** so text on a web page cannot talk its way past them.
+- **Nothing leaves your Mac.** Tillu refuses any model that is not running on it. Audio and screenshots are never saved.
+- **The orange microphone dot stays on,** because it is listening for its name. Turn that off in Tillu's menu and it
+  listens only while you hold the key.
+
+## Models
+
+| Job | Model | Size |
+|---|---|---|
+| See the screen and decide | [Holo 3.1](https://huggingface.co/Hcompany) 4B, or 9B with 24 GB of memory or more | 3.4 or 6.3 GB |
+| Confirm the name | [Whisper](https://github.com/openai/whisper) small.en | 0.5 GB |
+| Write down the request | [Parakeet](https://huggingface.co/moondream/parakeet-ultra) 0.6B | 0.7 GB |
+| Hear the name | A detector trained for this project | 0.1 MB, on a 2.4 MB speech model |
+
+A task that needs the screen uses about 1,700 tokens a step, all of them on your Mac. Changing a note's title took about
+5,000. Simple commands use none. You can [use another vision model](docs/settings.md#another-model) from Ollama or Hugging
+Face.
+
+## Limits
+
+- It is a small model. Short tasks in ordinary windows work well, and long ones can lose it.
+- It can say "done" when it isn't, so look before you rely on it.
+- It takes one screenshot per step, so it cannot follow things that move.
+- Say requests in English. Unusual names can come out wrong: tap Control+Space and type those.
+
+[How it was tested](docs/testing.md), with the numbers.
+
+## Development
+
+```bash
+uv run pytest -q
+```
+
+`src/tillu/agent.py` is the loop, `safety.py` the checks, `wake.py` and `voice.py` the hearing, and `mac/` everything that
+touches macOS. [docs/testing.md](docs/testing.md) covers the tests that use a real model and a real Mac.
+
+## About
+
+The name comes from the Telugu film *DJ Tillu*.
+
+Designed, directed and tested by [Tarun Patnala](https://tarunpatnala.github.io/). Claude wrote the code.
+
+**Built on:** [Ollama](https://ollama.com), Holo 3.1 by H Company, Whisper by OpenAI through
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper), Parakeet by NVIDIA as tuned by Moondream, through
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), Google's [speech embedding](https://arxiv.org/abs/2002.01322) as
+converted by [openWakeWord](https://github.com/dscripka/openWakeWord), and
+[PyObjC](https://github.com/ronaldoussoren/pyobjc). [Freefall](https://github.com/walidboulanouar/freefall) showed which
+macOS details matter.
+
+**License:** [MIT](LICENSE) for the code. The bundled detector has [its own terms](src/tillu/ears/README.md).
