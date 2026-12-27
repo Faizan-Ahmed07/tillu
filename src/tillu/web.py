@@ -90,7 +90,11 @@ def visit(request: str) -> Visit | None:
         return Visit(site, front, browser, rest=request)
     rest = _said(m["rest"])
     if verb in {"play", "watch"} and not rest:
+        query = re.sub(r"^(?:the|a) ", "", query)
+        query, fullscreen = re.subn(r" in full ?screen$", "", query)
         rest = f"{verb} the video that fits “{query}” best"
+        if fullscreen:
+            rest += " in full screen"
     return Visit(site, results.format(quote_plus(query)), browser, query, rest)
 
 
